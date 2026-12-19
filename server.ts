@@ -11,16 +11,26 @@ import {
   createPasswordUser,
   createPlaylist,
   createSong,
+  deleteMediaFile,
   deleteUserPlaylist,
   deleteUserSong,
+  getMediaFileMeta,
+  getMediaFileSlice,
   getPlaylistWithSongs,
   getUserByEmail,
   listSongs,
   listUserPlaylists,
   removeSongFromPlaylist,
+  saveMediaFile,
 } from './src/db/queries.ts';
 import { hashPassword, signSessionToken, verifyPassword } from './src/lib/auth-security.ts';
-import { optionalAuth, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  clearSessionCookie,
+  optionalAuth,
+  requireAuth,
+  setSessionCookie,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
 import { parseWavDurationSeconds } from './src/utils/audioLogic.ts';
 
 dotenv.config();
@@ -71,38 +81,8 @@ const COVER_EXT_MAP: Record<string, string> = {
 
 const COVER_THEMES = ['violet-obsidian', 'cobalt-midnight', 'indigo-slate', 'obsidian-blue'];
 
-const uploadStorage = multer.diskStorage({
-  destination: (_req, file, cb) => {
-    if (file.fieldname === 'audio') {
-      cb(null, AUDIO_DIR);
-    } else if (file.fieldname === 'cover') {
-      cb(null, COVER_DIR);
-    } else {
-      cb(new Error('Unexpected upload field.'), '');
-    }
-  },
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    if (file.fieldname === 'audio') {
-      const safeExt = AUDIO_EXT_MAP[ext];
-      if (!safeExt) {
-        cb(new Error('Only MP3 and WAV audio files are allowed.'), '');
-        return;
-      }
-      cb(null, `${crypto.randomUUID()}${safeExt}`);
-      return;
-    }
-    const safeExt = COVER_EXT_MAP[ext];
-    if (!safeExt) {
-      cb(new Error('Cover image must be JPG, PNG, or WebP.'), '');
-      return;
-    }
-    cb(null, `${crypto.randomUUID()}${safeExt}`);
-  },
-});
-
 const uploadMiddleware = multer({
-  storage: uploadStorage,
+  storage: multer.memoryStorage(),
   limits: {
     fileSize: 25 * 1024 * 1024,
     files: 2,
@@ -112,12 +92,19 @@ const uploadMiddleware = multer({
     if (file.fieldname === 'audio') {
       const allowedAudio =
         Boolean(AUDIO_EXT_MAP[ext]) &&
-        (file.mimetype === 'audio/mpeg' ||
-          file.mimetype === 'audio/mp3' ||
-          file.mimetype === 'audio/wav' ||
-          file.mimetype === 'audio/x-wav' ||
-          file.mimetype === 'audio/wave' ||
-          file.mimetype === 'application/octet-stream');
+        [
+          'audio/mpeg',
+          'audio/mp3',
+          'audio/mpeg3',
+          'audio/x-mpeg-3',
+          'audio/x-mpeg',
+          'audio/wav',
+          'audio/x-wav',
+          'audio/wave',
+          'audio/vnd.wave',
+          'application/octet-stream',
+          '',
+        ].includes(file.mimetype);
       if (!allowedAudio) {
         cb(new Error('Only MP3 and WAV audio files are supported.'));
         return;
@@ -156,60 +143,141 @@ const playlistNameSchema = z.object({
   name: z.string().trim().min(1, 'Playlist name is required.').max(80),
 });
 
-// Media streaming with HTTP Range support for audio seeking
-app.get('/api/media/audio/:filename', (req: Request, res: Response) => {
-  const filePath = resolveConfinedPath(AUDIO_DIR, String(req.params.filename || ''));
-  if (!filePath || !fs.existsSync(filePath)) {
-    res.status(404).json({ error: 'Audio file not found.' });
-    return;
-  }
+// Media streaming with HTTP Range support backed by PostgreSQL (with local disk fallback)
+const MAX_RANGE_CHUNK_BYTES = 2 * 1024 * 1024;
 
-  const stat = fs.statSync(filePath);
-  const ext = path.extname(filePath).toLowerCase();
-  const contentType = ext === '.mp3' ? 'audio/mpeg' : 'audio/wav';
-  const range = req.headers.range;
-
-  res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Content-Type', contentType);
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-
-  if (range) {
-    const match = /bytes=(\d*)-(\d*)/.exec(range);
-    if (!match) {
-      res.status(416).end();
+app.get('/api/media/audio/:filename', async (req: Request, res: Response) => {
+  try {
+    const filename = String(req.params.filename || '');
+    if (!SAFE_FILENAME_RE.test(filename)) {
+      res.status(400).json({ error: 'Invalid filename.' });
       return;
     }
-    const start = match[1] ? Number.parseInt(match[1], 10) : 0;
-    const end = match[2] ? Number.parseInt(match[2], 10) : stat.size - 1;
-    if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= stat.size) {
-      res.status(416).end();
+
+    const filePath = resolveConfinedPath(AUDIO_DIR, filename);
+    const hasDiskFile = Boolean(filePath && fs.existsSync(filePath));
+    const meta = hasDiskFile ? null : await getMediaFileMeta(filename, 'audio');
+
+    if (!hasDiskFile && !meta) {
+      res.status(404).json({ error: 'Audio file not found.' });
       return;
     }
-    const safeEnd = Math.min(end, stat.size - 1);
-    res.status(206);
-    res.setHeader('Content-Range', `bytes ${start}-${safeEnd}/${stat.size}`);
-    res.setHeader('Content-Length', String(safeEnd - start + 1));
-    fs.createReadStream(filePath, { start, end: safeEnd }).pipe(res);
-    return;
-  }
 
-  res.setHeader('Content-Length', String(stat.size));
-  fs.createReadStream(filePath).pipe(res);
+    const ext = path.extname(filename).toLowerCase();
+    const contentType = meta?.contentType || (ext === '.mp3' ? 'audio/mpeg' : 'audio/wav');
+    const totalSize = hasDiskFile && filePath ? fs.statSync(filePath).size : meta!.sizeBytes;
+    const range = req.headers.range;
+
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+
+    if (req.method === 'HEAD') {
+      res.setHeader('Content-Length', String(totalSize));
+      res.status(200).end();
+      return;
+    }
+
+    if (range) {
+      const match = /bytes=(\d*)-(\d*)/.exec(range);
+      if (!match) {
+        res.status(416).end();
+        return;
+      }
+      const start = match[1] ? Number.parseInt(match[1], 10) : 0;
+      const requestedEnd = match[2] ? Number.parseInt(match[2], 10) : totalSize - 1;
+      if (
+        Number.isNaN(start) ||
+        Number.isNaN(requestedEnd) ||
+        start > requestedEnd ||
+        start >= totalSize
+      ) {
+        res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+        return;
+      }
+      const boundedEnd = match[2]
+        ? Math.min(requestedEnd, totalSize - 1)
+        : Math.min(start + MAX_RANGE_CHUNK_BYTES - 1, totalSize - 1);
+      const length = boundedEnd - start + 1;
+
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${boundedEnd}/${totalSize}`);
+      res.setHeader('Content-Length', String(length));
+
+      if (hasDiskFile && filePath) {
+        fs.createReadStream(filePath, { start, end: boundedEnd }).pipe(res);
+        return;
+      }
+      const chunk = await getMediaFileSlice(filename, 'audio', start, length);
+      if (!chunk) {
+        res.status(404).end();
+        return;
+      }
+      res.end(chunk);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    if (hasDiskFile && filePath) {
+      fs.createReadStream(filePath).pipe(res);
+      return;
+    }
+    const fullBuffer = await getMediaFileSlice(filename, 'audio', 0, totalSize);
+    if (!fullBuffer) {
+      res.status(404).end();
+      return;
+    }
+    res.end(fullBuffer);
+  } catch (error) {
+    console.error('GET /api/media/audio error:', error);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Failed to stream audio.' });
+    }
+  }
 });
 
-app.get('/api/media/covers/:filename', (req: Request, res: Response) => {
-  const filePath = resolveConfinedPath(COVER_DIR, String(req.params.filename || ''));
-  if (!filePath || !fs.existsSync(filePath)) {
-    res.status(404).json({ error: 'Cover image not found.' });
-    return;
+app.get('/api/media/covers/:filename', async (req: Request, res: Response) => {
+  try {
+    const filename = String(req.params.filename || '');
+    if (!SAFE_FILENAME_RE.test(filename)) {
+      res.status(400).json({ error: 'Invalid filename.' });
+      return;
+    }
+
+    const filePath = resolveConfinedPath(COVER_DIR, filename);
+    const hasDiskFile = Boolean(filePath && fs.existsSync(filePath));
+    const meta = hasDiskFile ? null : await getMediaFileMeta(filename, 'covers');
+
+    if (!hasDiskFile && !meta) {
+      res.status(404).json({ error: 'Cover image not found.' });
+      return;
+    }
+
+    const ext = path.extname(filename).toLowerCase();
+    const contentType =
+      meta?.contentType ||
+      (ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+
+    if (hasDiskFile && filePath) {
+      fs.createReadStream(filePath).pipe(res);
+      return;
+    }
+    const fullBuffer = await getMediaFileSlice(filename, 'covers', 0, meta!.sizeBytes);
+    if (!fullBuffer) {
+      res.status(404).end();
+      return;
+    }
+    res.end(fullBuffer);
+  } catch (error) {
+    console.error('GET /api/media/covers error:', error);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Failed to load cover image.' });
+    }
   }
-  const ext = path.extname(filePath).toLowerCase();
-  const contentType =
-    ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
-  res.setHeader('Content-Type', contentType);
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Cache-Control', 'public, max-age=86400');
-  fs.createReadStream(filePath).pipe(res);
 });
 
 // Auth routes
@@ -240,6 +308,7 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       email: user.email,
       username: user.username,
     });
+    setSessionCookie(res, token);
 
     res.status(201).json({
       token,
@@ -276,6 +345,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       email: user.email,
       username: user.username,
     });
+    setSessionCookie(res, token);
 
     res.json({
       token,
@@ -294,7 +364,15 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
 
 app.post('/api/auth/google', requireAuth, (req: AuthRequest, res: Response) => {
   const user = req.authUser!;
+  const sessionToken = signSessionToken({
+    userId: user.id,
+    uid: user.uid,
+    email: user.email,
+    username: user.username,
+  });
+  setSessionCookie(res, sessionToken);
   res.json({
+    token: sessionToken,
     user: {
       id: user.id,
       username: user.username,
@@ -304,7 +382,28 @@ app.post('/api/auth/google', requireAuth, (req: AuthRequest, res: Response) => {
   });
 });
 
+app.post('/api/auth/logout', (_req: Request, res: Response) => {
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/session', optionalAuth, (req: AuthRequest, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const user = req.authUser;
+  res.json({
+    user: user
+      ? {
+          id: user.id,
+          username: user.username,
+          email: user.email,
+          authProvider: user.authProvider,
+        }
+      : null,
+  });
+});
+
 app.get('/api/auth/me', requireAuth, (req: AuthRequest, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   const user = req.authUser!;
   res.json({
     user: {
@@ -331,6 +430,7 @@ app.post('/api/auth/forgot-password', (req: Request, res: Response) => {
 // Song routes
 app.get('/api/songs', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     const search = typeof req.query.search === 'string' ? req.query.search : '';
     const onlyMine = req.query.scope === 'mine';
     if (onlyMine && !req.authUser) {
@@ -369,44 +469,38 @@ app.post(
     const files = req.files as Record<string, Express.Multer.File[]> | undefined;
     const audioFile = files?.audio?.[0];
     const coverFile = files?.cover?.[0];
-
-    const cleanupFiles = () => {
-      if (audioFile && fs.existsSync(audioFile.path)) {
-        try {
-          fs.unlinkSync(audioFile.path);
-        } catch {
-          // ignore
-        }
-      }
-      if (coverFile && fs.existsSync(coverFile.path)) {
-        try {
-          fs.unlinkSync(coverFile.path);
-        } catch {
-          // ignore
-        }
-      }
-    };
+    let savedAudioUrl: string | null = null;
+    let savedCoverUrl: string | null = null;
 
     try {
       const titleRaw = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
       if (!titleRaw || titleRaw.length > 100) {
-        cleanupFiles();
         res.status(400).json({ error: 'Song title is required (1 to 100 characters).' });
         return;
       }
-      if (!audioFile) {
-        cleanupFiles();
+      if (!audioFile || !audioFile.buffer) {
         res.status(400).json({ error: 'Please upload an MP3 or WAV audio file.' });
         return;
       }
 
-      const ext = path.extname(audioFile.filename).toLowerCase();
-      const fileType: 'mp3' | 'wav' = ext === '.mp3' ? 'mp3' : 'wav';
+      const safeAudioExt = AUDIO_EXT_MAP[path.extname(audioFile.originalname).toLowerCase()];
+      if (!safeAudioExt) {
+        res.status(400).json({ error: 'Only MP3 and WAV audio files are allowed.' });
+        return;
+      }
+      const fileType: 'mp3' | 'wav' = safeAudioExt === '.mp3' ? 'mp3' : 'wav';
+      const audioFilename = `${crypto.randomUUID()}${safeAudioExt}`;
+      const audioContentType = fileType === 'mp3' ? 'audio/mpeg' : 'audio/wav';
 
       let duration = 0;
       if (fileType === 'wav') {
-        const buf = fs.readFileSync(audioFile.path);
-        duration = parseWavDurationSeconds(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+        duration = parseWavDurationSeconds(
+          new Uint8Array(
+            audioFile.buffer.buffer,
+            audioFile.buffer.byteOffset,
+            audioFile.buffer.byteLength,
+          ),
+        );
       }
       if (duration <= 0) {
         const clientDuration = Number(req.body?.duration);
@@ -415,12 +509,43 @@ app.post(
         }
       }
 
+      await saveMediaFile({
+        filename: audioFilename,
+        kind: 'audio',
+        contentType: audioContentType,
+        buffer: audioFile.buffer,
+      });
+      savedAudioUrl = `/api/media/audio/${audioFilename}`;
+
+      if (coverFile && coverFile.buffer) {
+        const safeCoverExt = COVER_EXT_MAP[path.extname(coverFile.originalname).toLowerCase()];
+        if (!safeCoverExt) {
+          await deleteMediaFile(savedAudioUrl, '/api/media/audio/');
+          res.status(400).json({ error: 'Cover image must be JPG, PNG, or WebP.' });
+          return;
+        }
+        const coverFilename = `${crypto.randomUUID()}${safeCoverExt}`;
+        const coverContentType =
+          safeCoverExt === '.png'
+            ? 'image/png'
+            : safeCoverExt === '.webp'
+              ? 'image/webp'
+              : 'image/jpeg';
+        await saveMediaFile({
+          filename: coverFilename,
+          kind: 'covers',
+          contentType: coverContentType,
+          buffer: coverFile.buffer,
+        });
+        savedCoverUrl = `/api/media/covers/${coverFilename}`;
+      }
+
       const theme = COVER_THEMES[crypto.randomInt(COVER_THEMES.length)];
       const created = await createSong({
         userId: req.authUser!.id,
         title: titleRaw,
-        audioUrl: `/api/media/audio/${audioFile.filename}`,
-        coverUrl: coverFile ? `/api/media/covers/${coverFile.filename}` : null,
+        audioUrl: savedAudioUrl,
+        coverUrl: savedCoverUrl,
         coverTheme: theme,
         duration,
         fileType,
@@ -428,7 +553,8 @@ app.post(
 
       res.status(201).json({ song: created });
     } catch (error) {
-      cleanupFiles();
+      await deleteMediaFile(savedAudioUrl, '/api/media/audio/');
+      await deleteMediaFile(savedCoverUrl, '/api/media/covers/');
       console.error('POST /api/songs error:', error);
       res.status(500).json({ error: 'Could not save song. Please try again.' });
     }
@@ -451,6 +577,8 @@ app.delete('/api/songs/:id', requireAuth, async (req: AuthRequest, res: Response
 
     safeUnlink(AUDIO_DIR, deleted.audioUrl, '/api/media/audio/');
     safeUnlink(COVER_DIR, deleted.coverUrl, '/api/media/covers/');
+    await deleteMediaFile(deleted.audioUrl, '/api/media/audio/');
+    await deleteMediaFile(deleted.coverUrl, '/api/media/covers/');
 
     res.json({ deletedId: deleted.id });
   } catch (error) {
@@ -462,6 +590,7 @@ app.delete('/api/songs/:id', requireAuth, async (req: AuthRequest, res: Response
 // Playlist routes
 app.get('/api/playlists', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     const items = await listUserPlaylists(req.authUser!.id);
     res.json({ playlists: items });
   } catch (error) {
@@ -488,25 +617,40 @@ app.post(
   },
   async (req: AuthRequest, res: Response) => {
     const coverFile = req.file;
+    let coverUrl: string | null = null;
     try {
       const parsed = playlistNameSchema.safeParse({ name: req.body?.name });
       if (!parsed.success) {
-        if (coverFile && fs.existsSync(coverFile.path)) fs.unlinkSync(coverFile.path);
         res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid playlist name.' });
         return;
       }
 
-      const coverUrl = coverFile ? `/api/media/covers/${coverFile.filename}` : null;
+      if (coverFile && coverFile.buffer) {
+        const safeCoverExt = COVER_EXT_MAP[path.extname(coverFile.originalname).toLowerCase()];
+        if (!safeCoverExt) {
+          res.status(400).json({ error: 'Cover image must be JPG, PNG, or WebP.' });
+          return;
+        }
+        const coverFilename = `${crypto.randomUUID()}${safeCoverExt}`;
+        const coverContentType =
+          safeCoverExt === '.png'
+            ? 'image/png'
+            : safeCoverExt === '.webp'
+              ? 'image/webp'
+              : 'image/jpeg';
+        await saveMediaFile({
+          filename: coverFilename,
+          kind: 'covers',
+          contentType: coverContentType,
+          buffer: coverFile.buffer,
+        });
+        coverUrl = `/api/media/covers/${coverFilename}`;
+      }
+
       const playlist = await createPlaylist(req.authUser!.id, parsed.data.name, coverUrl);
       res.status(201).json({ playlist });
     } catch (error) {
-      if (coverFile && fs.existsSync(coverFile.path)) {
-        try {
-          fs.unlinkSync(coverFile.path);
-        } catch {
-          // ignore
-        }
-      }
+      await deleteMediaFile(coverUrl, '/api/media/covers/');
       console.error('POST /api/playlists error:', error);
       res.status(500).json({ error: 'Failed to create playlist.' });
     }
@@ -515,6 +659,7 @@ app.post(
 
 app.get('/api/playlists/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     const playlistId = Number.parseInt(String(req.params.id), 10);
     if (!Number.isInteger(playlistId) || playlistId <= 0) {
       res.status(400).json({ error: 'Invalid playlist ID.' });
@@ -546,6 +691,7 @@ app.delete('/api/playlists/:id', requireAuth, async (req: AuthRequest, res: Resp
     }
     await deleteUserPlaylist(playlistId, req.authUser!.id);
     safeUnlink(COVER_DIR, existing.coverUrl, '/api/media/covers/');
+    await deleteMediaFile(existing.coverUrl, '/api/media/covers/');
     res.json({ deletedId: playlistId });
   } catch (error) {
     console.error('DELETE /api/playlists/:id error:', error);

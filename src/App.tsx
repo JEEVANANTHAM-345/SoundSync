@@ -33,9 +33,11 @@ import {
   apiCreatePlaylist,
   apiDeletePlaylist,
   apiDeleteSong,
+  apiFetchMe,
   apiFetchPlaylistDetail,
   apiFetchPlaylists,
   apiFetchSongs,
+  apiLogout,
   apiRemoveSongFromPlaylist,
   apiUploadSong,
   setAuthToken,
@@ -68,8 +70,9 @@ export default function App() {
   const [section, setSection] = useState<DashboardSection>('home');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  // Auth & User state (token kept strictly in memory via api.ts)
+  // Auth & User state (session persists across refresh via HttpOnly server cookie)
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
 
   // Data state
   const [songs, setSongs] = useState<SongRecord[]>([]);
@@ -99,14 +102,22 @@ export default function App() {
 
   // Persistent HTML5 Audio Player state
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const currentSongRef = useRef<SongRecord | null>(null);
   const [queue, setQueue] = useState<SongRecord[]>([]);
   const [currentSong, setCurrentSong] = useState<SongRecord | null>(null);
+  currentSongRef.current = currentSong;
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(0.8);
   const [isMuted, setIsMuted] = useState(false);
   const [isDucking, setIsDucking] = useState(false);
+  const volumeRef = useRef(0.8);
+  const isMutedRef = useRef(false);
+  const isDuckingRef = useRef(false);
+  volumeRef.current = volume;
+  isMutedRef.current = isMuted;
+  isDuckingRef.current = isDucking;
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
   const [shuffle, setShuffle] = useState(false);
 
@@ -145,7 +156,27 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void loadSongs();
+    let active = true;
+    const bootstrapSession = async () => {
+      try {
+        const me = await apiFetchMe();
+        if (active && me?.user) {
+          setUser(me.user);
+          setScreen('dashboard');
+        }
+      } catch {
+        // Not signed in — stay on current screen
+      } finally {
+        if (active) {
+          setAuthChecking(false);
+          void loadSongs();
+        }
+      }
+    };
+    void bootstrapSession();
+    return () => {
+      active = false;
+    };
   }, [loadSongs]);
 
   useEffect(() => {
@@ -157,46 +188,116 @@ export default function App() {
     }
   }, [user, loadPlaylists]);
 
-  // Sync audio element volume including temporary 10% duck while Let's Go is held
+  useEffect(() => {
+    if (!user) return;
+    const syncLibrary = () => {
+      if (document.visibilityState === 'visible') {
+        void loadSongs();
+        void loadPlaylists();
+      }
+    };
+    window.addEventListener('focus', syncLibrary);
+    document.addEventListener('visibilitychange', syncLibrary);
+    return () => {
+      window.removeEventListener('focus', syncLibrary);
+      document.removeEventListener('visibilitychange', syncLibrary);
+    };
+  }, [user, loadSongs, loadPlaylists]);
+
+  // Sync audio element volume including temporary 5% duck while Let's Go is held
   useEffect(() => {
     if (audioRef.current) {
       audioRef.current.volume = computeEffectiveVolume(volume, isMuted, isDucking);
     }
   }, [volume, isMuted, isDucking]);
 
-  const playSongFromQueue = useCallback((song: SongRecord, sourceQueue?: SongRecord[]) => {
-    if (sourceQueue && sourceQueue.length > 0) {
-      setQueue(sourceQueue);
-    } else {
-      setQueue((prev) => (prev.some((s) => s.id === song.id) ? prev : [song, ...prev]));
+  const handleDuckChange = useCallback((ducking: boolean) => {
+    if (isDuckingRef.current === ducking) return;
+    isDuckingRef.current = ducking;
+    if (audioRef.current) {
+      audioRef.current.volume = computeEffectiveVolume(
+        volumeRef.current,
+        isMutedRef.current,
+        ducking,
+      );
     }
-    const audio = audioRef.current;
-    setCurrentSong((prev) => {
-      if (prev && prev.id === song.id && audio) {
+    setIsDucking(ducking);
+  }, []);
+
+  const handleVolumeChange = useCallback((nextVolume: number) => {
+    const nextMuted = nextVolume > 0 && isMutedRef.current ? false : isMutedRef.current;
+    volumeRef.current = nextVolume;
+    isMutedRef.current = nextMuted;
+    if (audioRef.current) {
+      audioRef.current.volume = computeEffectiveVolume(
+        nextVolume,
+        nextMuted,
+        isDuckingRef.current,
+      );
+    }
+    setVolume(nextVolume);
+    if (nextVolume > 0 && isMuted) setIsMuted(false);
+  }, [isMuted]);
+
+  const handleToggleMute = useCallback(() => {
+    const nextMuted = !isMutedRef.current;
+    isMutedRef.current = nextMuted;
+    if (audioRef.current) {
+      audioRef.current.volume = computeEffectiveVolume(
+        volumeRef.current,
+        nextMuted,
+        isDuckingRef.current,
+      );
+    }
+    setIsMuted(nextMuted);
+  }, []);
+
+  const playSongFromQueue = useCallback(
+    (song: SongRecord, sourceQueue?: SongRecord[]) => {
+      if (sourceQueue && sourceQueue.length > 0) {
+        setQueue(sourceQueue);
+      } else {
+        setQueue((prev) => (prev.some((s) => s.id === song.id) ? prev : [song, ...prev]));
+      }
+
+      const audio = audioRef.current;
+      const activeSong = currentSongRef.current;
+
+      if (activeSong && activeSong.id === song.id && audio) {
         if (audio.paused) {
           audio
             .play()
             .then(() => setIsPlaying(true))
-            .catch(() => setIsPlaying(false));
+            .catch(() => {
+              setIsPlaying(false);
+              pushToast(
+                'error',
+                `Could not play "${song.title}". If this song was uploaded earlier, please re-upload it.`,
+              );
+            });
         } else {
           audio.pause();
           setIsPlaying(false);
         }
-        return prev;
+        return;
       }
+
+      currentSongRef.current = song;
+      setCurrentSong(song);
+      setCurrentTime(0);
+      setDuration(song.duration || 0);
+
       if (audio) {
         audio.src = song.audioUrl;
-        audio.currentTime = 0;
+        audio.load();
         audio
           .play()
           .then(() => setIsPlaying(true))
           .catch(() => setIsPlaying(false));
       }
-      setCurrentTime(0);
-      setDuration(song.duration || 0);
-      return song;
-    });
-  }, []);
+    },
+    [pushToast],
+  );
 
   const handleTogglePlay = useCallback(() => {
     const audio = audioRef.current;
@@ -205,7 +306,13 @@ export default function App() {
       audio
         .play()
         .then(() => setIsPlaying(true))
-        .catch(() => pushToast('error', 'Playback could not start. Click play again.'));
+        .catch(() => {
+          setIsPlaying(false);
+          pushToast(
+            'error',
+            `Could not play "${currentSong.title}". If this song was uploaded earlier, please re-upload it.`,
+          );
+        });
     } else {
       audio.pause();
       setIsPlaying(false);
@@ -280,11 +387,13 @@ export default function App() {
       audio.removeAttribute('src');
       audio.load();
     }
+    currentSongRef.current = null;
     setCurrentSong(null);
     setQueue([]);
     setIsPlaying(false);
     setCurrentTime(0);
     setDuration(0);
+    isDuckingRef.current = false;
     setIsDucking(false);
   }, []);
 
@@ -318,6 +427,11 @@ export default function App() {
     setAuthToken(null);
     setUser(null);
     clearAccountViewState();
+    try {
+      await apiLogout();
+    } catch {
+      // Ignore network errors while clearing cookie
+    }
     try {
       await signOutFirebase();
     } catch {
@@ -358,7 +472,13 @@ export default function App() {
         setSongs((prev) => prev.filter((s) => s.id !== confirmState.id));
         setQueue((prev) => prev.filter((s) => s.id !== confirmState.id));
         if (currentSong?.id === confirmState.id) {
-          audioRef.current?.pause();
+          const audio = audioRef.current;
+          if (audio) {
+            audio.pause();
+            audio.removeAttribute('src');
+            audio.load();
+          }
+          currentSongRef.current = null;
           setCurrentSong(null);
           setIsPlaying(false);
         }
@@ -500,6 +620,7 @@ export default function App() {
       <audio
         ref={audioRef}
         preload="metadata"
+        playsInline
         onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
         onLoadedMetadata={(e) => {
           const d = e.currentTarget.duration;
@@ -509,9 +630,13 @@ export default function App() {
         onPause={() => setIsPlaying(false)}
         onPlay={() => setIsPlaying(true)}
         onError={(e) => {
-          if (e.currentTarget.getAttribute('src') && currentSong) {
+          const active = currentSongRef.current;
+          if (e.currentTarget.getAttribute('src') && active) {
             setIsPlaying(false);
-            pushToast('error', `Could not play "${currentSong.title}".`);
+            pushToast(
+              'error',
+              `Audio file unavailable for "${active.title}". Please delete and re-upload it.`,
+            );
           }
         }}
       />
@@ -521,7 +646,13 @@ export default function App() {
         onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
       />
 
-      {screen === 'landing' && (
+      {authChecking && (
+        <div className="min-h-screen bg-[#08090C] flex items-center justify-center">
+          <div className="h-8 w-8 animate-spin rounded-full border-2 border-violet-500 border-t-transparent" />
+        </div>
+      )}
+
+      {!authChecking && screen === 'landing' && (
         <LandingPage
           sampleSongs={songs}
           onEnterDashboard={(initialSection) => {
@@ -540,7 +671,7 @@ export default function App() {
         />
       )}
 
-      {screen === 'auth' && (
+      {!authChecking && screen === 'auth' && (
         <AuthScreen
           mode={authMode}
           onSwitchMode={setAuthMode}
@@ -553,7 +684,7 @@ export default function App() {
         />
       )}
 
-      {screen === 'dashboard' && (
+      {!authChecking && screen === 'dashboard' && (
         <div className="min-h-screen bg-[#08090C] text-[#F4F5F8] flex">
           {/* Desktop Sidebar */}
           <aside className="hidden lg:flex fixed inset-y-0 left-0 z-30 w-64 flex-col border-r border-white/[0.07] bg-[#0D0F15] pb-24">
@@ -736,7 +867,7 @@ export default function App() {
           )}
 
           {/* Main Content Area */}
-          <div className="flex flex-1 flex-col min-w-0 lg:pl-64 pb-24">
+          <div className="flex flex-1 flex-col min-w-0 lg:pl-64 pb-28">
             {/* Top Bar */}
             <header className="sticky top-0 z-20 flex h-14 md:h-16 items-center justify-between gap-4 border-b border-white/[0.06] bg-[#08090C]/85 px-4 sm:px-6 lg:px-8 backdrop-blur-xl">
               <div className="flex items-center gap-3 flex-1 min-w-0">
@@ -1246,12 +1377,9 @@ export default function App() {
             onNext={handleNext}
             onPrevious={handlePrevious}
             onSeek={handleSeek}
-            onVolumeChange={(v) => {
-              setVolume(v);
-              if (v > 0 && isMuted) setIsMuted(false);
-            }}
-            onToggleMute={() => setIsMuted((prev) => !prev)}
-            onDuckChange={setIsDucking}
+            onVolumeChange={handleVolumeChange}
+            onToggleMute={handleToggleMute}
+            onDuckChange={handleDuckChange}
             onCycleRepeat={handleCycleRepeat}
             onToggleShuffle={() => setShuffle((prev) => !prev)}
           />

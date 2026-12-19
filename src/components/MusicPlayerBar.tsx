@@ -81,6 +81,7 @@ export function MusicPlayerBar({
 
   const duckButtonHandlers = {
     onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
+      e.preventDefault();
       try {
         e.currentTarget.setPointerCapture?.(e.pointerId);
       } catch {
@@ -113,15 +114,29 @@ export function MusicPlayerBar({
       data-testid="music-player-bar"
       className="fixed bottom-0 left-0 right-0 z-40 border-t border-white/[0.08] bg-[#0E1016]/95 backdrop-blur-2xl"
     >
-      {/* Mobile compact seek hairline along top edge */}
-      <div className="h-[2px] w-full bg-white/[0.08] md:hidden">
-        <div
-          className="h-full bg-gradient-to-r from-violet-500 to-blue-500 transition-[width] duration-100"
-          style={{ width: `${progressPct}%` }}
+      {/* Mobile interactive touch-friendly seek bar along top edge */}
+      <div className="relative h-4 w-full md:hidden flex items-center bg-[#0E1016]/90">
+        <div className="h-[4px] w-full bg-white/[0.14]">
+          <div
+            className="h-full bg-gradient-to-r from-violet-500 via-indigo-500 to-blue-500 transition-[width] duration-75"
+            style={{ width: `${progressPct}%` }}
+          />
+        </div>
+        <input
+          type="range"
+          min={0}
+          max={effectiveDuration || 100}
+          step={0.1}
+          value={Math.min(currentTime, effectiveDuration || 100)}
+          onChange={(e) => onSeek(Number(e.target.value))}
+          disabled={!currentSong || effectiveDuration <= 0}
+          aria-label="Seek song position"
+          data-testid="mobile-seek-slider"
+          className="soundsync-range absolute -inset-y-2 inset-x-0 h-8 w-full touch-none disabled:opacity-0 disabled:cursor-not-allowed"
         />
       </div>
 
-      <div className="mx-auto flex h-[66px] md:h-[84px] max-w-[1600px] items-center justify-between gap-2 md:gap-3 px-3 md:px-6">
+      <div className="mx-auto flex h-[74px] md:h-[86px] max-w-[1600px] items-center justify-between gap-2 md:gap-3 px-3 md:px-6">
         {/* Left: Track Info */}
         <div className="flex min-w-0 flex-1 md:flex-none md:w-[260px] items-center gap-2.5 md:gap-3">
           {currentSong ? (
@@ -255,21 +270,21 @@ export function MusicPlayerBar({
           </div>
         </div>
 
-        {/* Right: Let's Go (hold to duck volume to 10%) & Volume Controls */}
-        <div className="flex items-center justify-end gap-2 md:gap-2.5 md:w-[300px] shrink-0">
+        {/* Right: Let's Go (hold to duck volume to 5%) & Volume Controls */}
+        <div className="flex items-center justify-end gap-2 md:gap-3 md:w-[320px] shrink-0">
           <button
             type="button"
-            aria-label="Let's Go — hold to reduce volume to 10%"
+            aria-label="Let's Go — hold to reduce volume to 5%"
             aria-pressed={isDucking}
             data-testid="lets-go-duck-button"
             {...duckButtonHandlers}
-            className={`select-none touch-none min-w-[76px] text-center whitespace-nowrap shrink-0 rounded-full px-3.5 py-2 text-xs font-semibold transition-all duration-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-400 ${
+            className={`select-none touch-none min-w-[96px] md:min-w-[104px] h-11 text-center whitespace-nowrap shrink-0 rounded-full px-4 md:px-5 text-sm font-bold tracking-wide transition-none focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-400 ${
               isDucking
                 ? 'scale-95 bg-gradient-to-r from-violet-600 to-blue-600 text-white shadow-lg shadow-violet-900/50 ring-2 ring-violet-400/50'
-                : 'border border-white/15 bg-white/[0.06] text-white/90 hover:bg-white/[0.12] hover:border-violet-400/40'
+                : 'border border-white/15 bg-white/[0.08] text-white hover:bg-white/[0.14] hover:border-violet-400/50'
             }`}
           >
-            {isDucking ? '10%' : "Let's Go"}
+            {isDucking ? '5%' : "Let's Go"}
           </button>
 
           <button

@@ -23,11 +23,14 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
   if (inMemoryToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+  }
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(url, { ...init, headers });
+  const response = await fetch(url, { ...init, headers, credentials: 'include' });
   const contentType = response.headers.get('content-type') || '';
   const isJson = contentType.includes('application/json');
   const raw = isJson ? await response.json().catch(() => null) : null;
@@ -77,8 +80,12 @@ export async function apiExchangeGoogleToken(
   });
 }
 
-export async function apiFetchMe(): Promise<{ user: UserProfile }> {
-  return requestJson('/api/auth/me');
+export async function apiFetchMe(): Promise<{ user: UserProfile | null }> {
+  return requestJson('/api/auth/session');
+}
+
+export async function apiLogout(): Promise<{ ok: boolean }> {
+  return requestJson('/api/auth/logout', { method: 'POST' });
 }
 
 export async function apiForgotPassword(email: string): Promise<{ message: string }> {

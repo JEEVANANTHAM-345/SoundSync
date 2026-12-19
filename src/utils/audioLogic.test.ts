@@ -129,10 +129,10 @@ test('buildPlaylistCoverSlots returns up to four unique cover URLs', () => {
   assert.deepEqual(covers, ['/a.jpg', '/b.jpg', '/c.jpg', '/d.jpg']);
 });
 
-test('computeEffectiveVolume ducks audio to 10% while held and restores actual volume', () => {
+test('computeEffectiveVolume ducks audio to 5% while held and restores actual volume', () => {
   assert.equal(computeEffectiveVolume(0.8, false, false), 0.8);
-  assert.equal(computeEffectiveVolume(0.8, false, true), 0.1);
-  assert.equal(computeEffectiveVolume(0.05, false, true), 0.05);
+  assert.equal(computeEffectiveVolume(0.8, false, true), 0.05);
+  assert.equal(computeEffectiveVolume(0.02, false, true), 0.02);
   assert.equal(computeEffectiveVolume(0.8, true, false), 0);
   assert.equal(computeEffectiveVolume(0.8, true, true), 0);
   assert.equal(computeEffectiveVolume(1.5, false, false), 1);

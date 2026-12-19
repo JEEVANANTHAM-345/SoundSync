@@ -106,7 +106,7 @@ export function getPreviousTrackIndex(
   return currentIndex - 1;
 }
 
-export const DUCKED_VOLUME_LEVEL = 0.1;
+export const DUCKED_VOLUME_LEVEL = 0.05;
 
 export function computeEffectiveVolume(
   volume: number,

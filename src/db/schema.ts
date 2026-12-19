@@ -1,6 +1,7 @@
 import { relations } from 'drizzle-orm';
 import {
   boolean,
+  customType,
   integer,
   pgTable,
   serial,
@@ -8,6 +9,12 @@ import {
   timestamp,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return 'bytea';
+  },
+});
 
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
@@ -60,6 +67,15 @@ export const playlistSongs = pgTable(
     uniqueIndex('playlist_songs_unique_idx').on(table.playlistId, table.songId),
   ],
 );
+
+export const mediaFiles = pgTable('media_files', {
+  filename: text('filename').primaryKey(),
+  kind: text('kind').notNull(),
+  contentType: text('content_type').notNull(),
+  sizeBytes: integer('size_bytes').notNull(),
+  data: bytea('data').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
 
 export const usersRelations = relations(users, ({ many }) => ({
   songs: many(songs),

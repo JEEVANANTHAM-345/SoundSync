@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
-import { and, asc, desc, eq, ilike, isNull, or } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, isNull, or, sql } from 'drizzle-orm';
 import { db } from './index.ts';
-import { playlistSongs, playlists, songs, users } from './schema.ts';
+import { mediaFiles, playlistSongs, playlists, songs, users } from './schema.ts';
 import { buildPlaylistCoverSlots } from '../utils/audioLogic.ts';
 
 function toDbError(context: string, error: unknown): Error {
@@ -365,5 +365,78 @@ export async function removeSongFromPlaylist(playlistId: number, songId: number,
     return true;
   } catch (error) {
     throw toDbError('removeSongFromPlaylist failed', error);
+  }
+}
+
+export async function saveMediaFile(data: {
+  filename: string;
+  kind: 'audio' | 'covers';
+  contentType: string;
+  buffer: Buffer;
+}) {
+  try {
+    await db
+      .insert(mediaFiles)
+      .values({
+        filename: data.filename,
+        kind: data.kind,
+        contentType: data.contentType,
+        sizeBytes: data.buffer.byteLength,
+        data: data.buffer,
+      })
+      .onConflictDoNothing();
+  } catch (error) {
+    throw toDbError('saveMediaFile failed', error);
+  }
+}
+
+export async function getMediaFileMeta(filename: string, kind: 'audio' | 'covers') {
+  try {
+    const rows = await db
+      .select({
+        filename: mediaFiles.filename,
+        contentType: mediaFiles.contentType,
+        sizeBytes: mediaFiles.sizeBytes,
+      })
+      .from(mediaFiles)
+      .where(and(eq(mediaFiles.filename, filename), eq(mediaFiles.kind, kind)))
+      .limit(1);
+    return rows[0] ?? null;
+  } catch (error) {
+    throw toDbError('getMediaFileMeta failed', error);
+  }
+}
+
+export async function getMediaFileSlice(
+  filename: string,
+  kind: 'audio' | 'covers',
+  startZeroBased: number,
+  length: number,
+): Promise<Buffer | null> {
+  try {
+    const pgStart = Math.max(1, Math.floor(startZeroBased) + 1);
+    const pgLength = Math.max(1, Math.floor(length));
+    const rows = await db
+      .select({
+        chunk: sql<Buffer>`substring(${mediaFiles.data} from ${pgStart} for ${pgLength})`,
+      })
+      .from(mediaFiles)
+      .where(and(eq(mediaFiles.filename, filename), eq(mediaFiles.kind, kind)))
+      .limit(1);
+    const chunk = rows[0]?.chunk;
+    return chunk ? Buffer.from(chunk) : null;
+  } catch (error) {
+    throw toDbError('getMediaFileSlice failed', error);
+  }
+}
+
+export async function deleteMediaFile(mediaUrl: string | null | undefined, urlPrefix: string) {
+  if (!mediaUrl || !mediaUrl.startsWith(urlPrefix)) return;
+  const filename = mediaUrl.slice(urlPrefix.length);
+  if (!filename) return;
+  try {
+    await db.delete(mediaFiles).where(eq(mediaFiles.filename, filename));
+  } catch (error) {
+    console.error('deleteMediaFile failed:', error);
   }
 }
