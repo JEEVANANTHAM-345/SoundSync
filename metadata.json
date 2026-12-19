@@ -1,0 +1,6 @@
+{
+  "name": "SoundSync",
+  "description": "Discover, play, upload, and organize your favorite music with SoundSync — a modern music streaming platform with playlists, real audio playback, and instant search.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
